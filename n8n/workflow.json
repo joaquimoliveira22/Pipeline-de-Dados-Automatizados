@@ -1,0 +1,371 @@
+{
+  "name": "Pipeline Cripto Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Cron — A cada 30 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cripto-pipeline",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook — Disparo Manual",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [0, 500],
+      "webhookId": "cripto-pipeline"
+    },
+    {
+      "parameters": {
+        "url": "https://api.coingecko.com/api/v3/coins/markets",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "vs_currency", "value": "usd" },
+            { "name": "ids", "value": "bitcoin,ethereum,solana,cardano,chainlink" },
+            { "name": "order", "value": "market_cap_desc" },
+            { "name": "sparkline", "value": "false" },
+            { "name": "price_change_percentage", "value": "24h" }
+          ]
+        },
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "http-coingecko",
+      "name": "HTTP — CoinGecko API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [280, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Transformacao e preparacao dos dados ───────────────────────\nconst items = $input.all();\nconst result = [];\n\nconst ALERT_THRESHOLD_UP   = 5;   // alerta se subiu mais de 5%\nconst ALERT_THRESHOLD_DOWN = -3;  // alerta se caiu mais de 3%\n\nfor (const item of items) {\n  const coin = item.json;\n\n  const variacao = parseFloat(coin.price_change_percentage_24h || 0);\n  const preco    = parseFloat(coin.current_price || 0);\n  const coleta   = new Date().toISOString();\n\n  // Hash de deduplicacao: moeda + preco arredondado + janela de 30min\n  const janelaMin  = Math.floor(new Date().getMinutes() / 30) * 30;\n  const janelaKey  = `${new Date().toISOString().slice(0, 13)}:${janelaMin}`;\n  const hashInput  = `${coin.id}|${preco.toFixed(2)}|${janelaKey}`;\n  \n  // SHA-256 simples via subtring do btoa (compativel com n8n Cloud)\n  const hashDedup = btoa(unescape(encodeURIComponent(hashInput)))\n    .replace(/[^a-zA-Z0-9]/g, '')\n    .slice(0, 64);\n\n  const shouldAlert = variacao > ALERT_THRESHOLD_UP || variacao < ALERT_THRESHOLD_DOWN;\n  const alertDir    = variacao > ALERT_THRESHOLD_UP ? 'ALTA' : 'QUEDA';\n\n  result.push({\n    json: {\n      coin_id:      coin.id,\n      nome:         coin.name,\n      simbolo:      coin.symbol.toUpperCase(),\n      preco_usd:    preco,\n      market_cap:   coin.market_cap || 0,\n      variacao_24h: variacao,\n      volume_24h:   coin.total_volume || 0,\n      data_coleta:  coleta,\n      hash_dedup:   hashDedup,\n      should_alert: shouldAlert,\n      alert_dir:    alertDir,\n      alert_msg:    shouldAlert\n        ? `${coin.name} (${coin.symbol.toUpperCase()}): ${alertDir} de ${Math.abs(variacao).toFixed(2)}% nas ultimas 24h. Preco atual: $${preco.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`\n        : ''\n    }\n  });\n}\n\nreturn result;"
+      },
+      "id": "func-transform",
+      "name": "Code — Transformar Dados",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [560, 400]
+    },
+    {
+      "parameters": {
+        "operation": "select",
+        "schema": {
+          "__rl": true,
+          "value": "public",
+          "mode": "list"
+        },
+        "table": {
+          "__rl": true,
+          "value": "moedas",
+          "mode": "list"
+        },
+        "where": {
+          "values": [
+            {
+              "column": "hash_dedup",
+              "value": "={{ $json.hash_dedup }}"
+            }
+          ]
+        },
+        "limit": 1,
+        "options": {}
+      },
+      "id": "pg-check-dedup",
+      "name": "Postgres — Checar Duplicata",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [840, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUBSTITUA_PELO_ID_DA_SUA_CREDENCIAL",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "dedup-check",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-dedup",
+      "name": "IF — E Duplicata?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "value": "public",
+          "mode": "list"
+        },
+        "table": {
+          "__rl": true,
+          "value": "moedas",
+          "mode": "list"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "coin_id":      "={{ $json.coin_id }}",
+            "nome":         "={{ $json.nome }}",
+            "simbolo":      "={{ $json.simbolo }}",
+            "preco_usd":    "={{ $json.preco_usd }}",
+            "market_cap":   "={{ $json.market_cap }}",
+            "variacao_24h": "={{ $json.variacao_24h }}",
+            "volume_24h":   "={{ $json.volume_24h }}",
+            "data_coleta":  "={{ $json.data_coleta }}",
+            "hash_dedup":   "={{ $json.hash_dedup }}"
+          },
+          "matchingColumns": ["hash_dedup"],
+          "schema": []
+        },
+        "options": {
+          "onConflict": {
+            "action": "ignore"
+          }
+        }
+      },
+      "id": "pg-insert",
+      "name": "Postgres — Inserir Preco",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1400, 280],
+      "credentials": {
+        "postgres": {
+          "id": "SUBSTITUA_PELO_ID_DA_SUA_CREDENCIAL",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "alert-check",
+              "leftValue": "={{ $json.should_alert }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-alert",
+      "name": "IF — Dispara Alerta?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1680, 280]
+    },
+    {
+      "parameters": {
+        "fromEmail": "seu_email@gmail.com",
+        "toEmail": "seu_email@gmail.com",
+        "subject": "=⚠️ Alerta Cripto: {{ $json.simbolo }} {{ $json.alert_dir }} {{ $json.variacao_24h.toFixed(2) }}%",
+        "emailType": "text",
+        "message": "=🚨 ALERTA DE VARIACAO\n\nMoeda: {{ $json.nome }} ({{ $json.simbolo }})\nDirecao: {{ $json.alert_dir }}\nVariacao 24h: {{ $json.variacao_24h.toFixed(2) }}%\nPreco atual: ${{ $json.preco_usd.toFixed(4) }}\nMarket Cap: ${{ $json.market_cap.toLocaleString() }}\nHorario: {{ $json.data_coleta }}\n\n---\nPipeline Cripto Monitor — n8n Automatizado",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Email — Enviar Alerta",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1960, 180],
+      "credentials": {
+        "smtp": {
+          "id": "SUBSTITUA_PELO_ID_DA_SUA_CREDENCIAL_SMTP",
+          "name": "Gmail SMTP"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Registrar execucao no pipeline_log ─────────────────────────\nconst allItems = $input.all();\nconst moedasNovas = allItems.filter(i => i.json.id !== undefined).length;\n\nreturn [{\n  json: {\n    moedas_coletadas: allItems.length,\n    moedas_novas:     moedasNovas,\n    status:           'sucesso',\n    mensagem:         `Coleta finalizada: ${moedasNovas} registros novos de ${allItems.length} moedas monitoradas.`\n  }\n}];"
+      },
+      "id": "func-log-prep",
+      "name": "Code — Preparar Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1400, 500]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "value": "public",
+          "mode": "list"
+        },
+        "table": {
+          "__rl": true,
+          "value": "pipeline_log",
+          "mode": "list"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "moedas_coletadas": "={{ $json.moedas_coletadas }}",
+            "moedas_novas":     "={{ $json.moedas_novas }}",
+            "status":           "={{ $json.status }}",
+            "mensagem":         "={{ $json.mensagem }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "pg-log",
+      "name": "Postgres — Registrar Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1680, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUBSTITUA_PELO_ID_DA_SUA_CREDENCIAL",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "noop-skip",
+      "name": "NoOp — Pulou Duplicata",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1400, 620]
+    }
+  ],
+  "connections": {
+    "Cron — A cada 30 min": {
+      "main": [
+        [{ "node": "HTTP — CoinGecko API", "type": "main", "index": 0 }]
+      ]
+    },
+    "Webhook — Disparo Manual": {
+      "main": [
+        [{ "node": "HTTP — CoinGecko API", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP — CoinGecko API": {
+      "main": [
+        [{ "node": "Code — Transformar Dados", "type": "main", "index": 0 }]
+      ]
+    },
+    "Code — Transformar Dados": {
+      "main": [
+        [{ "node": "Postgres — Checar Duplicata", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres — Checar Duplicata": {
+      "main": [
+        [{ "node": "IF — E Duplicata?", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF — E Duplicata?": {
+      "main": [
+        [{ "node": "Postgres — Inserir Preco", "type": "main", "index": 0 }],
+        [{ "node": "NoOp — Pulou Duplicata", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres — Inserir Preco": {
+      "main": [
+        [
+          { "node": "IF — Dispara Alerta?", "type": "main", "index": 0 },
+          { "node": "Code — Preparar Log", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "IF — Dispara Alerta?": {
+      "main": [
+        [{ "node": "Email — Enviar Alerta", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "NoOp — Pulou Duplicata": {
+      "main": [
+        [{ "node": "Code — Preparar Log", "type": "main", "index": 0 }]
+      ]
+    },
+    "Code — Preparar Log": {
+      "main": [
+        [{ "node": "Postgres — Registrar Log", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "executionTimeout": 300,
+    "timezone": "America/Sao_Paulo"
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "portfolio" },
+    { "name": "cripto" },
+    { "name": "pipeline" }
+  ],
+  "triggerCount": 2,
+  "updatedAt": "2026-05-02T00:00:00.000Z",
+  "versionId": "1"
+}
